@@ -1,0 +1,28 @@
+plugins {
+    id 'com.android.application'
+    id 'com.chaquo.python'
+}
+android {
+    namespace 'az.elvin.remote'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'az.elvin.remote'
+        minSdk 24
+        targetSdk 34
+        versionCode 1
+        versionName '1.0.0-alpha'
+        ndk { abiFilters 'arm64-v8a' }
+    }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+}
+chaquopy {
+    defaultConfig {
+        version = '3.11'
+        pip {
+            install 'samsungtvws[encrypted]==2.7.2'
+            install 'aiohttp==3.10.10'
+            install 'cryptography==42.0.8'
+            install 'websockets==14.2'
+        }
+    }
+}
