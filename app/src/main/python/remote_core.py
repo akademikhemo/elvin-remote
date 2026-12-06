@@ -26,6 +26,17 @@ def safe_error(exc):
     if isinstance(exc,ValueError): return 'Məlumat düzgün deyil və ya cihaz gözlənilməyən cavab qaytardı.'
     if isinstance(exc,(OSError,ConnectionError)): return 'Şəbəkə bağlantısı kəsildi və ya port əlçatan deyil.'
     return 'Əməliyyat alınmadı ('+type(exc).__name__+').'
+async def encrypted_receive_loop(connection):
+    """Reply to legacy Socket.IO heartbeat packets on the same connection."""
+    try:
+        while True:
+            packet=await connection.recv()
+            if isinstance(packet,str) and packet.startswith('2::'):
+                await connection.send(packet)
+    except Exception as exc:
+        if type(exc).__name__ not in ('ConnectionClosed','ConnectionClosedOK','ConnectionClosedError'):
+            raise
+
 class Controller:
     def __init__(self,statefile):
         self.statefile=statefile; self.loop=asyncio.new_event_loop()
@@ -118,7 +129,9 @@ class Controller:
         except Exception: pass
     async def _open_encrypted(self,token,session):
         from samsungtvws.encrypted.remote import SamsungTVEncryptedWSAsyncRemote
-        self.remote=SamsungTVEncryptedWSAsyncRemote(self.host,web_session=await self._http(),token=str(token),session_id=str(session),port=8000,timeout=8,key_press_delay=0.12)
+        class HeartbeatRemote(SamsungTVEncryptedWSAsyncRemote):
+            _do_start_listening=staticmethod(encrypted_receive_loop)
+        self.remote=HeartbeatRemote(self.host,web_session=await self._http(),token=str(token),session_id=str(session),port=8000,timeout=8,key_press_delay=0.12)
         await self.remote.start_listening(); self.mode='encrypted'
     async def _pin(self,pin):
         if self.auth is None or not re.fullmatch(r'[0-9]{4}',str(pin)):
@@ -130,11 +143,53 @@ class Controller:
         self.auth=None; data=read_state(self.statefile); data[self.host]={'token':str(token),'session':str(sid)}
         save_state(self.statefile,data); await self._open_encrypted(token,sid)
         return {'ok':True,'message':'PIN qəbul edildi. Düymələri sına.'}
+    async def _restore_encrypted(self):
+        saved=read_state(self.statefile).get(self.host,{})
+        if not isinstance(saved,dict) or not saved.get('token') or not saved.get('session'):
+            return False
+        await self._disconnect()
+        # Keep the selected mode so the next button can try again if the TV is temporarily offline.
+        self.mode='encrypted'
+        try:
+            await asyncio.wait_for(self._open_encrypted(saved['token'],saved['session']),10)
+            return True
+        except Exception:
+            await self._disconnect()
+            self.mode='encrypted'
+            return False
+    async def _send_encrypted(self,key):
+        from samsungtvws.encrypted.remote import SendRemoteKey
+        await self.remote.send_command(SendRemoteKey.click(key),key_press_delay=0.10)
     async def _key(self,key):
         key=key_name(key)
-        if self.mode=='encrypted' and self.remote:
-            from samsungtvws.encrypted.remote import SendRemoteKey
-            await self.remote.send_command(SendRemoteKey.click(key),key_press_delay=0.10)
+        if self.mode=='encrypted':
+            restored=False
+            if self.remote is None or not self.remote.is_alive():
+                if not await self._restore_encrypted():
+                    return {'ok':False,'recoverable':True,'message':'TV əlçatmazdır. Növbəti düymədə avtomatik qoşulacaq.'}
+                restored=True
+            try:
+                await self._send_encrypted(key)
+            except Exception as exc:
+                if type(exc).__name__ not in ('ConnectionClosed','ConnectionClosedError','ConnectionClosedOK'):
+                    raise
+                # Delivery can be ambiguous after a socket closes. Never replay a
+                # power or toggle command automatically after an attempted send.
+                if key in ('KEY_POWER','KEY_POWEROFF','KEY_MUTE','KEY_PLAY','KEY_PAUSE','KEY_PRECH'):
+                    if key not in ('KEY_POWER','KEY_POWEROFF'):
+                        await self._restore_encrypted()
+                    return {'ok':False,'recoverable':True,'message':'Bağlantı kəsildi. Əmrin icrasını TV-də yoxla.'}
+                if restored or not await self._restore_encrypted():
+                    return {'ok':False,'recoverable':True,'message':'Bağlantı kəsildi. Növbəti düymədə yenidən yoxlanacaq.'}
+                try:
+                    await self._send_encrypted(key)
+                except Exception as retry_exc:
+                    if type(retry_exc).__name__ not in ('ConnectionClosed','ConnectionClosedError','ConnectionClosedOK'):
+                        raise
+                    return {'ok':False,'recoverable':True,'message':'TV bağlantını bağladı. Növbəti düymədə yenidən yoxlanacaq.'}
+                restored=True
+            if restored:
+                return {'ok':True,'message':'Avtomatik qoşuldu · Göndərildi: '+key[4:]}
         elif self.mode=='websocket' and self.ws:
             await self.ws.send(json.dumps({'method':'ms.remote.control','params':{'Cmd':'Click','DataOfCmd':key,'Option':'false','TypeOfRemote':'SendRemoteKey'}}))
         else: return {'ok':False,'message':'Əvvəlcə TV-yə qoşul.'}
@@ -145,7 +200,7 @@ class Controller:
         return {'ok':True,'message':'Yerli cütləşmə məlumatı silindi.'}
     def connect(self,host,mode): return self._call(self._connect(host,mode),45)
     def pin(self,pin): return self._call(self._pin(pin),40)
-    def key(self,key): return self._call(self._key(key),12)
+    def key(self,key): return self._call(self._key(key),40)
     def diagnose(self,host): return self._call(self._diagnose(host),10)
     def discover(self,ip): return self._call(self._discover(ip),35)
     def forget(self,host): return self._call(self._forget(host),12)

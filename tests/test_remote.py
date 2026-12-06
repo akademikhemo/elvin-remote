@@ -1,6 +1,6 @@
 import sys,tempfile,unittest,json
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 sys.path.insert(0,str(Path(__file__).parents[1]/'app/src/main/python'))
 import remote_core as r
 class Tests(unittest.TestCase):
@@ -43,4 +43,50 @@ class Tests(unittest.TestCase):
                 self.assertTrue(json.loads(c.forget('192.168.1.123'))['ok'])
                 self.assertEqual(r.read_state(f),{})
             finally: c.shutdown()
+    def test_heartbeat(self):
+        import asyncio
+        class ConnectionClosedError(Exception): pass
+        ws=AsyncMock()
+        ws.recv.side_effect=['1::','2::','2::','5::payload',ConnectionClosedError()]
+        asyncio.run(r.encrypted_receive_loop(ws))
+        self.assertEqual([c.args[0] for c in ws.send.call_args_list],['2::','2::'])
+    def test_reconnect_before_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            c=r.Controller(str(Path(tmp)/'pair.json'))
+            try:
+                c.mode='encrypted';c.remote=Mock();c.remote.is_alive.return_value=False
+                c._restore_encrypted=AsyncMock(return_value=True)
+                c._send_encrypted=AsyncMock()
+                result=json.loads(c.key('KEY_VOLUP'))
+                self.assertTrue(result['ok'])
+                c._restore_encrypted.assert_awaited_once()
+                c._send_encrypted.assert_awaited_once_with('KEY_VOLUP')
+            finally:
+                c.remote=None;c.shutdown()
+    def test_reconnect_after_closed(self):
+        class ConnectionClosedError(Exception): pass
+        with tempfile.TemporaryDirectory() as tmp:
+            c=r.Controller(str(Path(tmp)/'pair.json'))
+            try:
+                c.mode='encrypted';c.remote=Mock();c.remote.is_alive.return_value=True
+                c._restore_encrypted=AsyncMock(return_value=True)
+                c._send_encrypted=AsyncMock(side_effect=[ConnectionClosedError(),None])
+                self.assertTrue(json.loads(c.key('KEY_VOLUP'))['ok'])
+                self.assertEqual(c._send_encrypted.await_count,2)
+                c._restore_encrypted.assert_awaited_once()
+            finally:
+                c.remote=None;c.shutdown()
+    def test_no_power_replay(self):
+        class ConnectionClosedError(Exception): pass
+        with tempfile.TemporaryDirectory() as tmp:
+            c=r.Controller(str(Path(tmp)/'pair.json'))
+            try:
+                c.mode='encrypted';c.remote=Mock();c.remote.is_alive.return_value=True
+                c._restore_encrypted=AsyncMock(return_value=True)
+                c._send_encrypted=AsyncMock(side_effect=ConnectionClosedError())
+                self.assertFalse(json.loads(c.key('KEY_POWEROFF'))['ok'])
+                c._send_encrypted.assert_awaited_once()
+                c._restore_encrypted.assert_not_awaited()
+            finally:
+                c.remote=None;c.shutdown()
 if __name__=='__main__': unittest.main()
